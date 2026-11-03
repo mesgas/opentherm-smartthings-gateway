@@ -66,6 +66,15 @@ constexpr float CTRL_I_MAX      = 25;    // limit of the integral term (C of flo
 constexpr float CTRL_ECO_FLOW_MAX = 50;  // "normal" ceiling of the computed flow temperature
 constexpr float CTRL_BOOST_ERR    = 1.0; // if the house is colder than this for CTRL_BOOST_AFTER_MS, the ceiling rises to the cap
 constexpr unsigned long CTRL_BOOST_AFTER_MS = 1800000;   // 30 minutes
+// Slow creep: when the room stays below target (by CREEP_ERR or more) for CREEP_AFTER_MS although the burner is
+// running, the heating-curve ceiling rises by CREEP_RATE C/min up to CREEP_MAX above the curve. It decays when the
+// room is above target or heating is off. Without it a radiator system that is slightly undersized for the curve
+// settles just below the target and never reaches it.
+constexpr float CTRL_CREEP_ERR   = 0.25;
+constexpr unsigned long CTRL_CREEP_AFTER_MS = 3600000;   // 60 minutes
+constexpr float CTRL_CREEP_RATE  = 2.0f / 60.0f;         // 2 C per hour
+constexpr float CTRL_CREEP_MAX   = 6;
+constexpr float CTRL_CREEP_DECAY = 0.1;                  // C per minute
 constexpr float CTRL_FIRE_MARGIN  = 3;   // when far below target the ceiling follows the REAL flow temperature + this margin,
                                          // so the burner actually fires (the flow then climbs gradually)
 constexpr float CTRL_RETURN_MAX   = 55;  // above this return temperature the flow is reduced (no condensing)

@@ -76,6 +76,8 @@ float ctrlI = 0;            // integral term (learned, stored in flash)
 float ctrlCeil = 0;         // current flow temperature ceiling
 bool  ctrlBoost = false;    // recovery: the house has been well below target for too long
 unsigned long highErrSince = 0;
+float ctrlCreep = 0;        // extra ceiling above the heating curve (see CTRL_CREEP_*)
+unsigned long lowErrSince = 0;
 unsigned long lastRoomMs = 0;    // last room temperature update
 unsigned long lastCtrlWrite = 0;
 
@@ -191,7 +193,7 @@ static void controlStep() {
     Serial.printf("Auto flow %s\n", flowAuto ? "RUNNING" : (cfg.flowAuto ? "waiting (thermostat is not asking for heat)" : "off"));
   }
   ctrlFlowActive = flowAuto;
-  if (!ctrlActive && !ctrlFlowActive) { ctrlHeat = false; highErrSince = 0; return; }   // the learned integral is kept
+  if (!ctrlActive && !ctrlFlowActive) { ctrlHeat = false; highErrSince = 0; lowErrSince = 0; return; }   // the learned integral is kept
 
   const float target = ctrlActive ? cfg.roomTarget : vRoomSet;
   const float err = target - vRoom;
@@ -207,12 +209,22 @@ static void controlStep() {
   if (err > CTRL_BOOST_ERR) { if (!highErrSince) highErrSince = now; } else { highErrSince = 0; }
   ctrlBoost = highErrSince != 0 && (now - highErrSince) > CTRL_BOOST_AFTER_MS;
 
+  // slow creep of the ceiling when the target is not reached for a long time
+  const float dtMin = CTRL_STEP_MS / 60000.0f;
+  if (ctrlHeat && err >= CTRL_CREEP_ERR) {
+    if (!lowErrSince) lowErrSince = now;
+    if (now - lowErrSince > CTRL_CREEP_AFTER_MS) ctrlCreep = fminf(CTRL_CREEP_MAX, ctrlCreep + CTRL_CREEP_RATE * dtMin);
+  } else {
+    lowErrSince = 0;
+    if (!ctrlHeat || err <= -0.1f) ctrlCreep = fmaxf(0.0f, ctrlCreep - CTRL_CREEP_DECAY * dtMin);
+  }
+
   // flow ceiling: "eco" (condensing) or the configured cap when recovering
   // with the outdoor probe the ceiling follows the heating curve, otherwise it is fixed
   const float ecoMax = (cfg.outdoorEnabled && !isnan(vOut))
       ? fmaxf(CTRL_FLOW_MIN, CTRL_CURVE_BASE + CTRL_CURVE_SLOPE * (CTRL_CURVE_REF - vOut))
       : CTRL_ECO_FLOW_MAX;
-  float ceil = ctrlBoost ? cfg.chMax : fminf(cfg.chMax, ecoMax);
+  float ceil = ctrlBoost ? cfg.chMax : fminf(cfg.chMax, ecoMax + ctrlCreep);
   // far below target: do not wait for the boost. The ceiling follows the real flow temperature plus a margin,
   // so the requested flow is always above the actual one and the burner fires (it climbs step by step)
   if (ctrlHeat && err > CTRL_BOOST_ERR && !isnan(vFlow)) {
@@ -242,7 +254,7 @@ static void controlStep() {
   }
   Serial.printf("Regulation: room=%.1f target=%.1f err=%+.1f heating=%s flow=%.0f ceiling=%.0f%s I=%.1f return=%.1f\n",
                 vRoom, target, err, ctrlHeat ? "YES" : "no", ctrlHeat ? ctrlTSet : 0.0f, ceil,
-                ctrlBoost ? " (recovery)" : "", ctrlI, vRet);
+                ctrlBoost ? " (recovery)" : "", ctrlI, ctrlCreep, vRet);
 }
 
 // called by sOT.process() when a request arrives from the thermostat
@@ -640,6 +652,7 @@ static void sendState(int code = 200) {
   putF(c, "integral", ctrlI);
   putF(c, "ceiling", ctrlCeil, 0);
   c["boost"] = ctrlBoost;
+  putF(c, "creep", ctrlCreep, 1);
   doc["wifiRssi"] = WiFi.RSSI();
   doc["heapFree"] = ESP.getFreeHeap();
   doc["heapMin"] = ESP.getMinFreeHeap();
