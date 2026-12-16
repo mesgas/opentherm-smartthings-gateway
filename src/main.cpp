@@ -17,6 +17,7 @@
 //                        roomControl, roomTarget, flowAuto, outdoorEnabled
 //   GET  /api/ids        OpenTherm IDs seen (debug)
 //   GET  /api/diag       link errors and pauses, per side (see diag.h)
+//   POST /api/diag/quiet 15 min test: errors with Wi-Fi on, then off (5 min), then on again
 //   GET  /api/probe?id=N read-only test request of one ID
 //   GET  /                statistics page (24 h charts)
 //   GET  /api/stats      24 h summary (burner minutes, starts, condensing share...); ?range=30d for 30 days
@@ -103,9 +104,32 @@ unsigned long lastForwardMs = 0;
 bool     pollPending = false;
 uint16_t boilerFails = 0;
 uint32_t framesOk = 0;
+bool netUp = false;
 uint32_t thermostatGaps = 0;   // times the thermostat went silent for IDLE_AFTER_MS
 
 static uint16_t dataOf(unsigned long frame) { return frame & 0xFFFF; }
+
+// The library times each half bit (500 us) with a busy wait. On the single-core C3 the Wi-Fi task preempts loop() and
+// stretches them, and the other side drops the frame (measured: 13-18 % of the requests unanswered with the radio on,
+// under 1 % with it off). So each frame (34 ms) is sent above the Wi-Fi task's priority; waiting for the answer is not.
+struct TxPriority {
+  const UBaseType_t before = uxTaskPriorityGet(nullptr);
+  TxPriority()  { vTaskPrioritySet(nullptr, configMAX_PRIORITIES - 1); }
+  ~TxPriority() { vTaskPrioritySet(nullptr, before); }
+};
+
+static unsigned long otRequest(unsigned long request) {     // as mOT.sendRequest()
+  bool sent;
+  { TxPriority p; sent = mOT.sendRequestAync(request); }
+  if (!sent) return 0;
+  while (!mOT.isReady()) { mOT.process(); yield(); }
+  return mOT.getLastResponse();
+}
+
+static void otRespond(unsigned long response) {             // as sOT.sendResponse()
+  TxPriority p;
+  sOT.sendResponse(response);
+}
 
 static unsigned long withData(unsigned long frame, uint16_t data) {
   unsigned long f = (frame & 0x7FFF0000UL) | data;
@@ -273,7 +297,7 @@ static void processRequest(unsigned long request, OpenThermResponseStatus status
   // The boiler has no outdoor probe: if the gateway has one, it answers the thermostat itself (ID 27)
   if (id == 27 && type == T_READ_DATA && cfg.outdoorEnabled && !isnan(vOut)) {
     const int16_t raw = (int16_t)roundf(vOut * 256.0f);   // signed f8.8 (the library would clamp negatives)
-    sOT.sendResponse(OpenTherm::buildResponse(OpenThermMessageType::READ_ACK, (OpenThermMessageID)27, (uint16_t)raw));
+    otRespond(OpenTherm::buildResponse(OpenThermMessageType::READ_ACK, (OpenThermMessageID)27, (uint16_t)raw));
     framesOk++;
     lastForwardMs = millis();
     pollPending = POLL_ENABLED;
@@ -322,7 +346,7 @@ static void processRequest(unsigned long request, OpenThermResponseStatus status
   }
 
   const unsigned long sentAt = millis();
-  unsigned long resp = mOT.sendRequest(fwd);
+  unsigned long resp = otRequest(fwd);
   const OpenThermResponseStatus rStatus = mOT.getLastResponseStatus();
   const uint32_t relayMs = millis() - sentAt;
   if (relayMs > diag.maxRelayMs) diag.maxRelayMs = relayMs;
@@ -351,7 +375,7 @@ static void processRequest(unsigned long request, OpenThermResponseStatus status
     else         out = (resp & 0x7FFF0000UL) | data;
     if (OpenTherm::parity(out & 0x7FFFFFFFUL)) out |= 0x80000000UL; else out &= 0x7FFFFFFFUL;
   }
-  sOT.sendResponse(out);
+  otRespond(out);
 
   const uint8_t rType = (resp >> 28) & 0x7;
   if (rType == T_READ_ACK || rType == T_WRITE_ACK) {
@@ -379,7 +403,7 @@ static void pollStatusIdle() {
       (ctrlActive ? ctrlHeat : (tCh == 1 && millis() - lastForwardMs < THERMOSTAT_HOLD_MS));
   uint16_t flags = cfg.dhwEnable ? (1u << 9) : 0;
   if (heat) flags |= (1u << 8);
-  const unsigned long resp = mOT.sendRequest(
+  const unsigned long resp = otRequest(
       OpenTherm::buildRequest(OpenThermMessageType::READ_DATA, (OpenThermMessageID)0, flags));
   diagBoiler(diag.own, 0, mOT.getLastResponseStatus(), resp, 0);
   if (mOT.getLastResponseStatus() == OpenThermResponseStatus::SUCCESS && ((resp >> 28) & 0x7) == T_READ_ACK) {
@@ -417,7 +441,7 @@ static void pollExtra() {
   if (cfg.dhwOverride && (dhwWriteNow || lastDhwWrite == 0 || millis() - lastDhwWrite > DHW_REWRITE_MS)) {
     dhwWriteNow = false;
     lastDhwWrite = millis();
-    const unsigned long r = mOT.sendRequest(OpenTherm::buildRequest(OpenThermMessageType::WRITE_DATA, (OpenThermMessageID)56,
+    const unsigned long r = otRequest(OpenTherm::buildRequest(OpenThermMessageType::WRITE_DATA, (OpenThermMessageID)56,
                                                                     OpenTherm::temperatureToData(cfg.dhwSetpoint)));
     diagBoiler(diag.own, 56, mOT.getLastResponseStatus(), r, 0);
     return;
@@ -427,7 +451,7 @@ static void pollExtra() {
   // room regulation active: write the flow temperature even if the thermostat does not
   if (ctrlActive && millis() - lastCtrlWrite > CTRL_WRITE_MS) {
     lastCtrlWrite = millis();
-    const unsigned long r = mOT.sendRequest(OpenTherm::buildRequest(OpenThermMessageType::WRITE_DATA, (OpenThermMessageID)1,
+    const unsigned long r = otRequest(OpenTherm::buildRequest(OpenThermMessageType::WRITE_DATA, (OpenThermMessageID)1,
                                                                     OpenTherm::temperatureToData(ctrlHeat ? ctrlTSet : 0)));
     diagBoiler(diag.own, 1, mOT.getLastResponseStatus(), r, 0);
     vChSet = ctrlHeat ? ctrlTSet : 0;   // keep the reported flow setpoint in sync with what was sent
@@ -438,7 +462,7 @@ static void pollExtra() {
     const uint8_t id = POLL_IDS[idx];
     idx = (idx + 1) % sizeof(POLL_IDS);
     if (unsupported[id]) continue;
-    const unsigned long resp = mOT.sendRequest(
+    const unsigned long resp = otRequest(
         OpenTherm::buildRequest(OpenThermMessageType::READ_DATA, (OpenThermMessageID)id, 0));
     const OpenThermResponseStatus st = mOT.getLastResponseStatus();
     diagBoiler(diag.own, id, st, resp, 0);
@@ -921,9 +945,67 @@ static void handleIds() {
 }
 
 // Diagnostics: sends ONE read request to the boiler (ID 1-127, not the status) and shows the raw response.
+// Wi-Fi on / off / on test (POST /api/diag/quiet): does the radio disturb the OpenTherm transmission?
+// Three phases of QUIET_PHASE_MS; in the second one the radio is off. The relay keeps working throughout.
+constexpr uint32_t QUIET_PHASE_MS = 300000;
+static uint8_t  quietPhase = 0;          // 0 idle, 1 before (on), 2 off, 3 after (on)
+static uint8_t  quietMarks = 0;          // snapshots taken so far (0..4)
+static uint32_t quietSince = 0;
+static DiagSide quietBoiler[4], quietThermostat[4];
+
+static void quietSnapshot(uint8_t i) {
+  quietBoiler[i].ok      = diag.relay.ok + diag.own.ok;
+  quietBoiler[i].timeout = diag.relay.timeout + diag.own.timeout;
+  quietBoiler[i].corrupt = diag.relay.corrupt + diag.own.corrupt;
+  quietThermostat[i] = diag.thermostat;
+  quietMarks = i + 1;
+}
+
+static void quietTestStep() {
+  if (!quietPhase || millis() - quietSince < QUIET_PHASE_MS) return;
+  quietSnapshot(quietPhase);
+  quietSince = millis();
+  if (quietPhase == 1) {
+    server.close();
+    ArduinoOTA.end();
+    MDNS.end();
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+    netUp = false;
+  } else if (quietPhase == 2) {
+    WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
+    WiFi.setHostname(HOSTNAME);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    server.begin();
+  }
+  quietPhase = quietPhase == 3 ? 0 : quietPhase + 1;
+}
+
+static void handleQuiet() {
+  if (strlen(API_TOKEN) > 0 && server.header("X-Token") != API_TOKEN) { sendError(401, "invalid token"); return; }
+  if (quietPhase) { sendError(409, "test already running"); return; }
+  quietSnapshot(0);
+  quietPhase = 1;
+  quietSince = millis();
+  server.send(200, "application/json", "{\"started\":true}");
+}
+
 static void handleDiag() {
   JsonDocument doc;
   diagJson(doc);
+  JsonObject q = doc["quietTest"].to<JsonObject>();
+  q["phase"] = quietPhase;
+  static const char *const phases[] = { "wifiOnBefore", "wifiOff", "wifiOnAfter" };
+  for (uint8_t i = 1; i < quietMarks; i++) {
+    JsonObject p = q[phases[i - 1]].to<JsonObject>();
+    p["boilerOk"]          = quietBoiler[i].ok - quietBoiler[i - 1].ok;
+    p["boilerFailed"]      = quietBoiler[i].timeout + quietBoiler[i].corrupt
+                           - quietBoiler[i - 1].timeout - quietBoiler[i - 1].corrupt;
+    p["thermostatOk"]      = quietThermostat[i].ok - quietThermostat[i - 1].ok;
+    p["thermostatFailed"]  = quietThermostat[i].timeout + quietThermostat[i].corrupt
+                           - quietThermostat[i - 1].timeout - quietThermostat[i - 1].corrupt;
+  }
   String out;
   serializeJson(doc, out);
   server.send(200, "application/json", out);
@@ -932,7 +1014,7 @@ static void handleProbe() {
   const int id = server.hasArg("id") ? server.arg("id").toInt() : 25;
   if (id < 1 || id > 127) { sendError(400, "invalid id (1-127)"); return; }
 
-  const unsigned long resp = mOT.sendRequest(
+  const unsigned long resp = otRequest(
       OpenTherm::buildRequest(OpenThermMessageType::READ_DATA, (OpenThermMessageID)id, 0));
   const OpenThermResponseStatus st = mOT.getLastResponseStatus();
 
@@ -957,7 +1039,6 @@ static void handleProbe() {
 // ===========================================================================
 // Network
 // ===========================================================================
-bool netUp = false;
 bool otaBusy = false;
 
 static void handleNetwork() {
@@ -1033,6 +1114,7 @@ void setup() {
   server.on("/api/settings", HTTP_POST, handleSettings);
   server.on("/api/ids", HTTP_GET, handleIds);
   server.on("/api/diag", HTTP_GET, handleDiag);
+  server.on("/api/diag/quiet", HTTP_POST, handleQuiet);
   server.on("/api/probe", HTTP_GET, handleProbe);
   server.on("/", HTTP_GET, []() { server.send_P(200, "text/html", STATS_PAGE); });
   server.on("/api/stats", HTTP_GET, handleStats);
@@ -1053,8 +1135,11 @@ void loop() {
   TIMED(2, statsTick());
   TIMED(3, controlStep());
   TIMED(4, pollExtra());
-  TIMED(5, server.handleClient());
-  TIMED(6, handleNetwork());
+  quietTestStep();
+  if (quietPhase != 2) {                 // radio off during the middle phase of the Wi-Fi test
+    TIMED(5, server.handleClient());
+    TIMED(6, handleNetwork());
+  }
   statusLine();
   delay(1);
 }
