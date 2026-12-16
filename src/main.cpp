@@ -16,6 +16,7 @@
 //   POST /api/settings   JSON with one or more of: chEnable, dhwEnable, chMax, dhwSetpoint,
 //                        roomControl, roomTarget, flowAuto, outdoorEnabled
 //   GET  /api/ids        OpenTherm IDs seen (debug)
+//   GET  /api/diag       link errors and pauses, per side (see diag.h)
 //   GET  /api/probe?id=N read-only test request of one ID
 //   GET  /                statistics page (24 h charts)
 //   GET  /api/stats      24 h summary (burner minutes, starts, condensing share...); ?range=30d for 30 days
@@ -34,6 +35,7 @@
 #include "secrets.h"   // first: it may override HOSTNAME
 #include "config.h"
 #include "webpage.h"
+#include "diag.h"
 
 // ===========================================================================
 // OpenTherm
@@ -260,6 +262,7 @@ static void controlStep() {
 
 // called by sOT.process() when a request arrives from the thermostat
 static void processRequest(unsigned long request, OpenThermResponseStatus status) {
+  diagThermostat(status);
   if (status != OpenThermResponseStatus::SUCCESS) return;   // corrupted frame: the thermostat retries
 
   const uint8_t  type = (request >> 28) & 0x7;
@@ -318,8 +321,12 @@ static void processRequest(unsigned long request, OpenThermResponseStatus status
     }
   }
 
+  const unsigned long sentAt = millis();
   unsigned long resp = mOT.sendRequest(fwd);
   const OpenThermResponseStatus rStatus = mOT.getLastResponseStatus();
+  const uint32_t relayMs = millis() - sentAt;
+  if (relayMs > diag.maxRelayMs) diag.maxRelayMs = relayMs;
+  diagBoiler(diag.relay, id, rStatus, resp, relayMs);
   const uint8_t rawType = (resp >> 28) & 0x7;
   // The library marks the valid "DATA_INVALID" / "UNKNOWN_DATA_ID" responses as INVALID too:
   // they must be relayed to the thermostat as they are (parity OK), otherwise it times out.
@@ -374,6 +381,7 @@ static void pollStatusIdle() {
   if (heat) flags |= (1u << 8);
   const unsigned long resp = mOT.sendRequest(
       OpenTherm::buildRequest(OpenThermMessageType::READ_DATA, (OpenThermMessageID)0, flags));
+  diagBoiler(diag.own, 0, mOT.getLastResponseStatus(), resp, 0);
   if (mOT.getLastResponseStatus() == OpenThermResponseStatus::SUCCESS && ((resp >> 28) & 0x7) == T_READ_ACK) {
     ingest(0, resp);
   }
@@ -409,8 +417,9 @@ static void pollExtra() {
   if (cfg.dhwOverride && (dhwWriteNow || lastDhwWrite == 0 || millis() - lastDhwWrite > DHW_REWRITE_MS)) {
     dhwWriteNow = false;
     lastDhwWrite = millis();
-    mOT.sendRequest(OpenTherm::buildRequest(OpenThermMessageType::WRITE_DATA, (OpenThermMessageID)56,
-                                            OpenTherm::temperatureToData(cfg.dhwSetpoint)));
+    const unsigned long r = mOT.sendRequest(OpenTherm::buildRequest(OpenThermMessageType::WRITE_DATA, (OpenThermMessageID)56,
+                                                                    OpenTherm::temperatureToData(cfg.dhwSetpoint)));
+    diagBoiler(diag.own, 56, mOT.getLastResponseStatus(), r, 0);
     return;
   }
   if (!cfg.dhwOverride) lastDhwWrite = 0;
@@ -418,8 +427,9 @@ static void pollExtra() {
   // room regulation active: write the flow temperature even if the thermostat does not
   if (ctrlActive && millis() - lastCtrlWrite > CTRL_WRITE_MS) {
     lastCtrlWrite = millis();
-    mOT.sendRequest(OpenTherm::buildRequest(OpenThermMessageType::WRITE_DATA, (OpenThermMessageID)1,
-                                            OpenTherm::temperatureToData(ctrlHeat ? ctrlTSet : 0)));
+    const unsigned long r = mOT.sendRequest(OpenTherm::buildRequest(OpenThermMessageType::WRITE_DATA, (OpenThermMessageID)1,
+                                                                    OpenTherm::temperatureToData(ctrlHeat ? ctrlTSet : 0)));
+    diagBoiler(diag.own, 1, mOT.getLastResponseStatus(), r, 0);
     vChSet = ctrlHeat ? ctrlTSet : 0;   // keep the reported flow setpoint in sync with what was sent
     return;
   }
@@ -431,6 +441,7 @@ static void pollExtra() {
     const unsigned long resp = mOT.sendRequest(
         OpenTherm::buildRequest(OpenThermMessageType::READ_DATA, (OpenThermMessageID)id, 0));
     const OpenThermResponseStatus st = mOT.getLastResponseStatus();
+    diagBoiler(diag.own, id, st, resp, 0);
     const uint8_t rType = (resp >> 28) & 0x7;
     if (st == OpenThermResponseStatus::SUCCESS) {
       failCount[id] = 0;
@@ -910,6 +921,13 @@ static void handleIds() {
 }
 
 // Diagnostics: sends ONE read request to the boiler (ID 1-127, not the status) and shows the raw response.
+static void handleDiag() {
+  JsonDocument doc;
+  diagJson(doc);
+  String out;
+  serializeJson(doc, out);
+  server.send(200, "application/json", out);
+}
 static void handleProbe() {
   const int id = server.hasArg("id") ? server.arg("id").toInt() : 25;
   if (id < 1 || id > 127) { sendError(400, "invalid id (1-127)"); return; }
@@ -1014,6 +1032,7 @@ void setup() {
   server.on("/api/state", HTTP_GET, []() { sendState(); });
   server.on("/api/settings", HTTP_POST, handleSettings);
   server.on("/api/ids", HTTP_GET, handleIds);
+  server.on("/api/diag", HTTP_GET, handleDiag);
   server.on("/api/probe", HTTP_GET, handleProbe);
   server.on("/", HTTP_GET, []() { server.send_P(200, "text/html", STATS_PAGE); });
   server.on("/api/stats", HTTP_GET, handleStats);
@@ -1029,12 +1048,13 @@ void setup() {
 void loop() {
   if (otaBusy) { ArduinoOTA.handle(); return; }   // update in progress: receive only
   sOT.process();
-  readOutdoor();
-  statsTick();
-  controlStep();
-  pollExtra();
-  server.handleClient();
-  handleNetwork();
+#define TIMED(part, call) { const unsigned long t = millis(); call; diagStall(part, millis() - t); }
+  TIMED(1, readOutdoor());
+  TIMED(2, statsTick());
+  TIMED(3, controlStep());
+  TIMED(4, pollExtra());
+  TIMED(5, server.handleClient());
+  TIMED(6, handleNetwork());
   statusLine();
   delay(1);
 }
