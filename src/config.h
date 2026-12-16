@@ -100,6 +100,7 @@ constexpr bool          POLL_ENABLED    = true;
 // If the thermostat has been silent for IDLE_AFTER_MS, the gateway queries the boiler by itself (one value every IDLE_POLL_MS)
 constexpr unsigned long IDLE_AFTER_MS   = 5000;
 constexpr unsigned long IDLE_POLL_MS    = 2000;
+constexpr unsigned long THERMOSTAT_HOLD_MS = 60000;  // how long its last heating request is kept while silent
 constexpr unsigned long POLL_AFTER_MS   = 350;   // after the last thermostat request
 constexpr unsigned long POLL_WINDOW_MS  = 600;   // beyond this time the turn is skipped
 // With the hot water setpoint forced, it is rewritten to the boiler at this rate

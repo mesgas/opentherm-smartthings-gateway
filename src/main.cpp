@@ -101,6 +101,7 @@ unsigned long lastForwardMs = 0;
 bool     pollPending = false;
 uint16_t boilerFails = 0;
 uint32_t framesOk = 0;
+uint32_t thermostatGaps = 0;   // times the thermostat went silent for IDLE_AFTER_MS
 
 static uint16_t dataOf(unsigned long frame) { return frame & 0xFFFF; }
 
@@ -362,9 +363,14 @@ static void processRequest(unsigned long request, OpenThermResponseStatus status
 // Extra requests to the boiler (one per cycle, in the thermostat's pause)
 // ---------------------------------------------------------------------------
 // Without a thermostat nobody asks for the status (ID 0): the gateway does.
-// Enable bits sent: heating = 0 (no request), hot water = according to the switch.
+// The enable bits must be the ones the relay would send, otherwise a few seconds of thermostat silence switch the
+// burner off in the middle of a cycle: heating follows the room regulator when it is active, else the last thermostat
+// request for THERMOSTAT_HOLD_MS (then off); hot water follows the switch.
 static void pollStatusIdle() {
-  const uint16_t flags = cfg.dhwEnable ? (1u << 9) : 0;
+  const bool heat = cfg.chEnable &&
+      (ctrlActive ? ctrlHeat : (tCh == 1 && millis() - lastForwardMs < THERMOSTAT_HOLD_MS));
+  uint16_t flags = cfg.dhwEnable ? (1u << 9) : 0;
+  if (heat) flags |= (1u << 8);
   const unsigned long resp = mOT.sendRequest(
       OpenTherm::buildRequest(OpenThermMessageType::READ_DATA, (OpenThermMessageID)0, flags));
   if (mOT.getLastResponseStatus() == OpenThermResponseStatus::SUCCESS && ((resp >> 28) & 0x7) == T_READ_ACK) {
@@ -381,6 +387,8 @@ static void pollExtra() {
     if (!(POLL_ENABLED && now - lastForwardMs > IDLE_AFTER_MS && now - lastIdle > IDLE_POLL_MS)) return;
     lastIdle = now;
     idleTurn = true;
+    static unsigned long gapFor = 0;            // count each silence of the thermostat once
+    if (lastForwardMs != gapFor) { gapFor = lastForwardMs; thermostatGaps++; }
     static bool statusTurn = false;
     statusTurn = !statusTurn;                 // every other turn: status (flame, heating, hot water)
     if (statusTurn) { pollStatusIdle(); return; }
@@ -630,6 +638,7 @@ static void sendState(int code = 200) {
   doc["uptime"] = millis() / 1000;
   doc["frames"] = framesOk;
   doc["boilerFails"] = boilerFails;
+  doc["thermostatGaps"] = thermostatGaps;
 
   JsonObject s = doc["settings"].to<JsonObject>();
   s["chEnable"] = cfg.chEnable;
