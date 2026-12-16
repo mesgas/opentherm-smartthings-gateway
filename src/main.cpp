@@ -305,8 +305,9 @@ static void processRequest(unsigned long request, OpenThermResponseStatus status
     }
   } else if (id == 56 && type == T_WRITE_DATA) {              // hot water setpoint
     const float t = OpenTherm::getFloat(request);
-    // if the thermostat changes the value, it wins: the SmartThings override is dropped
-    if (cfg.dhwOverride && !isnan(lastThermoDhw) && fabsf(t - lastThermoDhw) > 0.05f) {
+    // With the app in command (roomControl) the value set from the app stays. Otherwise the thermostat is in command:
+    // if it changes its value, it wins and the SmartThings override is dropped.
+    if (cfg.dhwOverride && !cfg.roomControl && !isnan(lastThermoDhw) && fabsf(t - lastThermoDhw) > 0.05f) {
       cfg.dhwOverride = false;
       saveSettings();
     }
