@@ -231,6 +231,9 @@ end
 
 local function device_init(driver, device)
   emit(device, "main", capabilities.thermostatMode.supportedThermostatModes({ "off", "heat" }, { visibility = { displayed = false } }))
+  -- the target can be set in half degrees (the app takes the step from this range)
+  emit(device, "main", capabilities.thermostatHeatingSetpoint.heatingSetpointRange(
+    { value = { minimum = 10, maximum = 30, step = 0.5 }, unit = "C" }, { visibility = { displayed = false } }))
   start_polling(driver, device)
 end
 

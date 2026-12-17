@@ -73,7 +73,7 @@ constexpr unsigned long CTRL_BOOST_AFTER_MS = 1800000;   // 30 minutes
 constexpr float CTRL_CREEP_ERR   = 0.25;
 constexpr unsigned long CTRL_CREEP_AFTER_MS = 3600000;   // 60 minutes
 constexpr float CTRL_CREEP_RATE  = 2.0f / 60.0f;         // 2 C per hour
-constexpr float CTRL_CREEP_MAX   = 6;
+constexpr float CTRL_CREEP_MAX   = 3;
 constexpr float CTRL_CREEP_DECAY = 0.1;                  // C per minute
 constexpr float CTRL_FIRE_MARGIN  = 3;   // when far below target the ceiling follows the REAL flow temperature + this margin,
                                          // so the burner actually fires (the flow then climbs gradually)
